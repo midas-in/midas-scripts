@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-main.py – Primary orchestrator running setup, docTR initialization, batch detection, and human review.
+main.py – Primary orchestrator running setup, docTR initialization, streaming detection, and human review.
 Supports 2D images, WSI (.ndpi), and DICOM (.dcm) files.
 """
 import os
@@ -8,7 +8,10 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
 import csv
 from datetime import datetime
+import queue
 import sys
+import threading
+import traceback
 import tkinter as tk
 from tkinter import messagebox
 from doctr.models import ocr_predictor
@@ -26,6 +29,127 @@ from gui import (
 from keywords import KeywordMatcher
 import storage
 import wsi_scrubber
+
+
+class SlidingWindowPipeline:
+    """Scan files on a worker thread with bounded look-ahead for review."""
+
+    def __init__(
+        self,
+        all_paths: list,
+        session: config.SessionPaths,
+        model,
+        matcher: KeywordMatcher,
+        window_size: int = 20,
+    ):
+        self.all_paths = all_paths
+        self.session = session
+        self.model = model
+        self.matcher = matcher
+        self.total_files = len(all_paths)
+        self.results = queue.Queue(maxsize=window_size)
+        self.stop_event = threading.Event()
+        self.done = threading.Event()
+        self.error = None
+        self.failed_path = None
+        self.scanned_count = 0
+        self._thread = threading.Thread(
+            target=self._scan, name="anonymed-scanner", daemon=True
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+
+    def _put_result(self, record: dict) -> bool:
+        while not self.stop_event.is_set():
+            try:
+                self.results.put(record, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _scan_one(self, path: str) -> tuple:
+        name = os.path.basename(path)
+        ext = os.path.splitext(name)[1].lower()
+        if ext == ".ndpi":
+            print(f"  [WSI Slide] {name} flagged for Macro IFD unlinking & tag scrub")
+            record = {
+                "original_path": path,
+                "filename": name,
+                "img": wsi_scrubber.get_ndpi_thumbnail_bgr(path),
+                "auto_boxes": [],
+                "kw_hits": 0,
+                "is_wsi": True,
+                "is_dcm": False,
+            }
+            csv_row = [path, name, 0, "WSI_MACRO_STRIPPED", 0, "WSI"]
+            return record, csv_row
+
+        print(f"  Scanning {'[DICOM] ' if ext == '.dcm' else ''}{name} …", end=" ", flush=True)
+        boxes, img, kw_hits = detectors.auto_detect(self.model, path, self.matcher)
+        box_count = len(boxes) if boxes else 0
+        kw_tag = f"  [{kw_hits} keyword hit(s)]" if kw_hits else ""
+        status_tag = (
+            f"{box_count} box(es) detected{kw_tag}"
+            if box_count > 0 else "0 boxes (flagged for review)"
+        )
+        print(status_tag)
+        record = {
+            "original_path": path,
+            "filename": name,
+            "img": img,
+            "auto_boxes": boxes if boxes else [],
+            "kw_hits": kw_hits,
+            "is_wsi": False,
+            "is_dcm": ext == ".dcm",
+        }
+        csv_row = [
+            path,
+            name,
+            box_count,
+            cv_utils.boxes_to_str(boxes) if boxes else "",
+            kw_hits,
+            "DICOM" if ext == ".dcm" else "2D_IMAGE",
+        ]
+        return record, csv_row
+
+    def _scan(self) -> None:
+        try:
+            with open(self.session.detection_csv, "w", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerow([
+                    "original_path",
+                    "filename",
+                    "num_auto_boxes",
+                    "auto_boxes_coords",
+                    "keyword_hits",
+                    "file_type",
+                    "detected_at",
+                ])
+                for index, path in enumerate(self.all_paths, start=1):
+                    if self.stop_event.is_set():
+                        break
+                    name = os.path.basename(path)
+                    print(f"\n  Scanning item {index}/{self.total_files}: {name}")
+                    record, csv_row = self._scan_one(path)
+                    if self.stop_event.is_set():
+                        break
+                    writer.writerow(csv_row + [datetime.now().isoformat(timespec="seconds")])
+                    f.flush()
+                    self.scanned_count = index
+                    if not self._put_result(record):
+                        break
+        except Exception as error:
+            self.error = error
+            self.failed_path = path if "path" in locals() else None
+            print(f"\n[ERROR] Detection pipeline stopped: {error}")
+            traceback.print_exc()
+        finally:
+            self.done.set()
 
 
 def run_phase1_detection(
@@ -173,21 +297,12 @@ def main():
 
         # 5. Keyword rules initialization
         matcher = KeywordMatcher(paths.phi_keywords_file)
-
-        # 6. Phase 1 — Batch detection
-        detected = run_phase1_detection(
-            images, model, matcher, paths.detection_csv, status_window=status_window
-        )
     finally:
         status_window.close()
 
-    if not detected:
-        messagebox.showinfo("No images", "No valid images could be read.\nNothing to review.")
-        sys.exit(0)
-
-    # 7. Phase 2 — Interactive Review Window
+    # 6. Start scanning in the background while the review UI is available.
     print(f"{'═' * 60}")
-    print(f"  PHASE 2 — Human Review  ({len(detected)} item(s))")
+    print(f"  PHASE 2 — Human Review  ({len(images)} item(s))")
     print(f"{'═' * 60}\n")
     print("  Controls:")
     print("    Left-click auto box    → toggle on/off")
@@ -207,7 +322,15 @@ def main():
     root.geometry(f"{config.MAX_DISPLAY_W}x{config.MAX_DISPLAY_H + 140}")
 
     detect_callback = lambda p: detectors.auto_detect(model, p, matcher)
-    ReviewGUI(root, detected, paths, auto_detect_cb=detect_callback)
+    pipeline = SlidingWindowPipeline(
+        all_paths=images,
+        session=paths,
+        model=model,
+        matcher=matcher,
+        window_size=20,
+    )
+    ReviewGUI(root, [], paths, auto_detect_cb=detect_callback, pipeline=pipeline)
+    pipeline.start()
     root.mainloop()
 
     print("\n[DONE]")

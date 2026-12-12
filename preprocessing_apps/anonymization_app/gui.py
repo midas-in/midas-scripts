@@ -5,6 +5,7 @@ Supports standard raster images, WSI previews, and DICOM pixel verification.
 
 import copy
 import os
+import queue
 import shutil
 import sys
 import tkinter as tk
@@ -151,21 +152,35 @@ class ProcessingStatusWindow:
 
 class DicomTagDialog(tk.Toplevel):
     """
-    Optional dialog for editing MIDAS DICOM tags for this file or this session.
+    3-Column dialog for editing MIDAS DICOM tags for this file or session,
+    matching the Metadata-Only Direct Tag Editor layout.
     """
 
-    def __init__(self, parent, current_tags: dict, title: str = "MIDAS DICOM Tag Settings"):
+    def __init__(
+        self,
+        parent,
+        dcm_path: str,
+        saved_edits: dict,
+        session_defaults: dict,
+        remember_default: bool = False,
+        auto_inc_default: bool = True,
+        title: str = "MIDAS DICOM Tag Settings",
+    ):
         super().__init__(parent)
+        import dicom_scrubber
+
         self.title(title)
         self.configure(bg=THEME["bg"])
-        self.resizable(False, False)
+        self.resizable(True, True)
         self.transient(parent)
         self.grab_set()
 
-        self.result_tags = None
-        self.remember_var = tk.BooleanVar(value=False)
-        self.auto_inc_var = tk.BooleanVar(value=True)
+        self.result_edits = None
+        self.remember_var = tk.BooleanVar(value=remember_default)
+        self.auto_inc_var = tk.BooleanVar(value=auto_inc_default)
         self.entries = {}
+        self.preview_vars = {}
+        self.original_values = {}
 
         def make_btn(parent_widget, text, cmd, bg_color, fg_color="#ffffff", padx=12, pady=5, bold=True):
             lbl = tk.Label(
@@ -189,71 +204,154 @@ class DicomTagDialog(tk.Toplevel):
             text="DICOM Metadata & MIDAS Schema (Optional)",
             bg=THEME["bg"],
             fg=THEME["text"],
-            font=("Segoe UI", 12, "bold"),
-        ).pack(anchor="w", padx=16, pady=(12, 2))
+            font=FONT_TITLE,
+        ).pack(anchor="w", padx=18, pady=(14, 2))
 
         tk.Label(
             self,
-            text="Fields start blank. Only non-empty values you enter will be applied.",
+            text="Enter a value only for tags to modify. Leave Column 3 blank to keep the current value.",
             bg=THEME["bg"],
             fg=THEME["text_muted"],
-            font=("Segoe UI", 9),
-        ).pack(anchor="w", padx=16, pady=(0, 8))
+            font=FONT_BODY,
+        ).pack(anchor="w", padx=18, pady=(0, 10))
 
-        form = tk.Frame(self, bg=THEME["bg"])
-        form.pack(fill="both", expand=True, padx=16, pady=4)
+        # Fixed 3-Column Header Row
+        hdr_frame = tk.Frame(self, bg=THEME["bg"])
+        hdr_frame.pack(fill="x", padx=18)
+        for col_idx, weight in enumerate((2, 2, 2)):
+            hdr_frame.columnconfigure(col_idx, weight=weight, uniform="dcm_modal_col")
 
-        # Flat + Sequence field mapping
-        fields = [
-            ("PatientID", "Patient ID", current_tags.get("PatientID", "")),
-            ("AccessionNumber", "Accession Number (0008,0050)", current_tags.get("AccessionNumber", "")),
-            ("StudyDate", "Study Date YYYYMMDD (0008,0020)", current_tags.get("StudyDate", "")),
-            ("Modality", "Modality (0008,0060)", current_tags.get("Modality", "")),
-            ("StationName", "Station Name (0008,1010)", current_tags.get("StationName", "")),
-            ("SeriesDescription", "Series Description (0008,103E)", current_tags.get("SeriesDescription", "")),
-            ("InstitutionName", "Institution Name (0008,0080)", current_tags.get("InstitutionName", "")),
-            ("InstCodeValue", "Institution Code Value (0008,0082)", current_tags.get("InstitutionCodeSequence", {}).get("CodeValue", "")),
-            ("InstCodeMeaning", "Institution Code Meaning", current_tags.get("InstitutionCodeSequence", {}).get("CodeMeaning", "")),
-            ("IssuerOfPatientID", "Issuer of Patient ID (0010,0021)", current_tags.get("IssuerOfPatientID", "")),
-            ("OperatorsName", "Operators' Name (0008,1070)", current_tags.get("OperatorsName", "")),
-            ("ConsultingPhysicianName", "Consulting Physician (0008,009C)", current_tags.get("ConsultingPhysicianName", "")),
-            ("ROICreator", "ROI Creator ID (3006,004D)", current_tags.get("ROICreatorSequence", {}).get("ObservationSubject", "")),
-            ("ROIInterpreter", "ROI Interpreter ID (3006,004E)", current_tags.get("ROIInterpreterSequence", {}).get("ObservationSubject", "")),
-            ("Manufacturer", "Manufacturer (0008,0070)", current_tags.get("Manufacturer", "")),
-            ("ConsentForDistributionFlag", "Consent Flag (YES/NO)", current_tags.get("ConsentForDistributionFlag", "")),
-        ]
-
-        for row_idx, (key, label, val) in enumerate(fields):
-            tk.Label(form, text=label, bg=THEME["bg"], fg=THEME["text"], font=("Segoe UI", 9)).grid(
-                row=row_idx, column=0, sticky="w", pady=3, padx=(0, 12)
-            )
-            ent = tk.Entry(
-                form,
-                bg=THEME["input_bg"],
+        headers = (
+            "1. Metadata Name & DICOM Tag",
+            "2. Current / Saved Preview",
+            "3. Modify With (Leave Blank to Keep)",
+        )
+        for col_idx, text in enumerate(headers):
+            tk.Label(
+                hdr_frame,
+                text=text,
+                font=FONT_HEADING,
                 fg=THEME["text"],
-                insertbackground=THEME["text"],
-                width=34,
-                relief="flat",
-            )
-            ent.insert(0, str(val))
-            ent.grid(row=row_idx, column=1, sticky="ew", pady=3)
-            self.entries[key] = ent
+                bg=THEME["card"],
+                anchor="w",
+                padx=8,
+                pady=6,
+            ).grid(row=0, column=col_idx, sticky="ew", padx=2, pady=(0, 4))
 
-            # Add quick "+1" increment button next to PatientID
+        # Scrollable 3-Column Table Body
+        form_container = tk.Frame(self, bg=THEME["bg"])
+        form_container.pack(fill="both", expand=True, padx=18, pady=4)
+        form_canvas = tk.Canvas(
+            form_container,
+            bg=THEME["bg"],
+            highlightthickness=0,
+            height=max(240, min(520, self.winfo_screenheight() - 320)),
+        )
+        form_scrollbar = ttk.Scrollbar(
+            form_container, orient="vertical", command=form_canvas.yview
+        )
+        form_canvas.configure(yscrollcommand=form_scrollbar.set)
+        form_scrollbar.pack(side="right", fill="y")
+        form_canvas.pack(side="left", fill="both", expand=True)
+
+        form = tk.Frame(form_canvas, bg=THEME["bg"])
+        for col_idx, weight in enumerate((2, 2, 2)):
+            form.columnconfigure(col_idx, weight=weight, uniform="dcm_modal_col")
+
+        form_window = form_canvas.create_window((0, 0), window=form, anchor="nw")
+        form.bind(
+            "<Configure>",
+            lambda event: form_canvas.configure(scrollregion=form_canvas.bbox("all")),
+        )
+        form_canvas.bind(
+            "<Configure>",
+            lambda event: form_canvas.itemconfigure(form_window, width=event.width),
+        )
+
+        # Read existing DICOM values for Column 2
+        current_rows = dicom_scrubber.read_current_dicom_schema(dcm_path)
+        current_map = {r["key"]: r["current"] for r in current_rows}
+
+        for row_idx, (key, label, _) in enumerate(dicom_scrubber.MIDAS_INLINE_SCHEMA):
+            orig_val = current_map.get(key, "")
+            self.original_values[key] = orig_val
+
+            # Column 1: Metadata Name & DICOM Tag
+            tk.Label(
+                form,
+                text=label,
+                font=FONT_BODY,
+                fg=THEME["text"],
+                bg=THEME["bg"],
+                anchor="w",
+                padx=8,
+                pady=4,
+            ).grid(row=row_idx, column=0, sticky="ew", padx=2, pady=2)
+
+            # Column 2: Read-Only Current / Saved Preview
+            preview_var = tk.StringVar(value="")
+            self.preview_vars[key] = preview_var
+            tk.Entry(
+                form,
+                textvariable=preview_var,
+                state="readonly",
+                readonlybackground=THEME["card"],
+                fg=THEME["text_muted"],
+                relief="flat",
+                font=FONT_MONO,
+            ).grid(row=row_idx, column=1, sticky="ew", padx=4, pady=2, ipady=4)
+
+            # Column 3: Editable Modify With (starts blank unless previously edited/defaulted)
+            initial_val = saved_edits.get(key) or session_defaults.get(key, "")
+
             if key == "PatientID":
+                pid_cell = tk.Frame(form, bg=THEME["bg"])
+                pid_cell.grid(row=row_idx, column=2, sticky="ew", padx=4, pady=2)
+                pid_cell.columnconfigure(0, weight=1)
+
+                new_entry = tk.Entry(
+                    pid_cell,
+                    bg=THEME["input_bg"],
+                    fg=THEME["text"],
+                    insertbackground=THEME["text"],
+                    relief="flat",
+                    font=FONT_MONO,
+                )
+                new_entry.grid(row=0, column=0, sticky="ew", ipady=4)
+
                 make_btn(
-                    form,
+                    pid_cell,
                     text="+1 ID",
                     cmd=self._bump_id,
                     bg_color=THEME["accent_blue"],
                     fg_color="#ffffff",
                     padx=10,
                     pady=3,
-                ).grid(row=row_idx, column=2, padx=(6, 0))
+                ).grid(row=0, column=1, padx=(6, 0))
+            else:
+                new_entry = tk.Entry(
+                    form,
+                    bg=THEME["input_bg"],
+                    fg=THEME["text"],
+                    insertbackground=THEME["text"],
+                    relief="flat",
+                    font=FONT_MONO,
+                )
+                new_entry.grid(row=row_idx, column=2, sticky="ew", padx=4, pady=2, ipady=4)
+
+            if initial_val:
+                new_entry.insert(0, str(initial_val))
+
+            new_entry.bind(
+                "<KeyRelease>",
+                lambda event, field_key=key: self._update_preview(field_key),
+            )
+            self.entries[key] = new_entry
+            self._update_preview(key)
 
         # Options Checkboxes
         opts = tk.Frame(self, bg=THEME["bg"])
-        opts.pack(fill="x", padx=16, pady=(8, 4))
+        opts.pack(fill="x", padx=18, pady=(8, 4))
 
         tk.Checkbutton(
             opts,
@@ -281,7 +379,7 @@ class DicomTagDialog(tk.Toplevel):
 
         # Action Buttons
         btns = tk.Frame(self, bg=THEME["bg"])
-        btns.pack(fill="x", padx=16, pady=(10, 14))
+        btns.pack(fill="x", padx=18, pady=(10, 14))
 
         make_btn(
             btns,
@@ -305,42 +403,34 @@ class DicomTagDialog(tk.Toplevel):
             bold=True,
         ).pack(side="right")
 
+        self.update_idletasks()
+        requested_width = max(self.winfo_reqwidth(), 960)
+        screen_height = self.winfo_screenheight()
+        requested_height = self.winfo_reqheight()
+        max_height = max(460, screen_height - 80)
+        self.geometry(f"{requested_width}x{min(requested_height, max_height)}")
         self.wait_window()
 
+    def _update_preview(self, key: str):
+        typed = self.entries[key].get().strip()
+        self.preview_vars[key].set(typed or self.original_values.get(key, ""))
+
     def _bump_id(self):
-        curr = self.entries["PatientID"].get().strip()
+        curr = (
+            self.entries["PatientID"].get().strip()
+            or self.original_values.get("PatientID", "")
+        )
         self.entries["PatientID"].delete(0, "end")
         self.entries["PatientID"].insert(0, dicom_profile.increment_patient_id(curr))
+        self._update_preview("PatientID")
 
     def _apply(self):
-        updated = {
-            "PatientID": self.entries["PatientID"].get().strip(),
-            "AccessionNumber": self.entries["AccessionNumber"].get().strip(),
-            "StudyDate": self.entries["StudyDate"].get().strip(),
-            "Modality": self.entries["Modality"].get().strip(),
-            "StationName": self.entries["StationName"].get().strip(),
-            "SeriesDescription": self.entries["SeriesDescription"].get().strip(),
-            "InstitutionName": self.entries["InstitutionName"].get().strip(),
-            "InstitutionCodeSequence": {
-                "CodeValue": self.entries["InstCodeValue"].get().strip(),
-                "CodingSchemeDesignator": "MIDAS",
-                "CodeMeaning": self.entries["InstCodeMeaning"].get().strip(),
-            },
-            "IssuerOfPatientID": self.entries["IssuerOfPatientID"].get().strip(),
-            "OperatorsName": self.entries["OperatorsName"].get().strip(),
-            "ConsultingPhysicianName": self.entries["ConsultingPhysicianName"].get().strip(),
-            "ROICreatorSequence": {
-                "ObservationSubject": self.entries["ROICreator"].get().strip(),
-                "ObserverType": "DEVICE",
-            },
-            "ROIInterpreterSequence": {
-                "ObservationSubject": self.entries["ROIInterpreter"].get().strip(),
-                "ObserverType": "PERSON",
-            },
-            "Manufacturer": self.entries["Manufacturer"].get().strip(),
-            "ConsentForDistributionFlag": self.entries["ConsentForDistributionFlag"].get().strip().upper(),
-        }
-        self.result_tags = updated
+        entered = {}
+        for key, entry in self.entries.items():
+            val = entry.get().strip()
+            if val:
+                entered[key] = val.upper() if key == "ConsentForDistributionFlag" else val
+        self.result_edits = entered
         self.destroy()
 
 
@@ -859,12 +949,22 @@ class StartupDialog:
 # ──────────────────────────────────────────────────────────────────
 
 class ReviewGUI:
-    def __init__(self, root, detected_records: list, session_paths: config.SessionPaths, auto_detect_cb=None):
+    def __init__(
+        self,
+        root,
+        detected_records: list,
+        session_paths: config.SessionPaths,
+        auto_detect_cb=None,
+        pipeline=None,
+    ):
         self.root = root
         set_window_icon(self.root, "anonymous.ico")
         self.records = detected_records
         self.session_paths = session_paths
         self.auto_detect_cb = auto_detect_cb
+        self.pipeline = pipeline
+        self._pending_idx = None
+        self._pipeline_error_shown = False
         self.idx = 0
         self.history = []
 
@@ -877,56 +977,111 @@ class ReviewGUI:
         self.scale = 1.0
         self._metadata_only = False
 
-        self._build_ui()
-        self.root.after(150, lambda: self._load(0))
+        # Output filename prefix radio state: False = Original Name (Default), True = Anonymized_ Prefix
+        self.use_anon_prefix_var = tk.BooleanVar(value=False)
 
-        self.midas_tags = copy.deepcopy(config.DEFAULT_MIDAS_TAGS)
+        # Session-wide DICOM tag defaults & PatientID tracking
+        self.session_inline_defaults = {}
+        self.remember_session_tags = False
         self.auto_increment_id = True
-        self.patient_id_map = {}  # Maps original source folder/patient key -> assigned pseudo PatientID
+        self.patient_id_map = {}  # Maps source folder -> assigned pseudo PatientID
         self.saved_inline_dcm_edits = {}
-    
-    def _get_tags_for_record(self, rec: dict) -> dict:
-        """
-        Returns per-file manual tags if customized; otherwise resolves explicitly
-        entered session tags and an optional auto-incremented PatientID per folder.
-        """
-        if "custom_midas_tags" in rec:
-            return rec["custom_midas_tags"]
 
-        # Group slices in the same directory under the same PatientID; increment for new folders
-        parent_key = os.path.dirname(rec["original_path"])
-        if parent_key not in self.patient_id_map:
-            assigned_id = self.midas_tags.get("PatientID", "")
-            self.patient_id_map[parent_key] = assigned_id
-            if self.auto_increment_id and assigned_id:
-                self.midas_tags["PatientID"] = dicom_profile.increment_patient_id(assigned_id)
+        self._build_ui()
+        if self.pipeline is None:
+            self.root.after(150, lambda: self._load(0))
+        else:
+            self.lbl_file.config(text="Scanning first item...")
+            self.lbl_stat.config(text=f"0 of {self.pipeline.total_files} scanned")
+            self.root.after(100, lambda: self._request_record(0))
 
-        resolved = copy.deepcopy(self.midas_tags)
-        resolved["PatientID"] = self.patient_id_map[parent_key]
+    def _resolve_target_output_path(self, original_path: str) -> str:
+        """
+        Computes the output file path based on the 'Output Name' radio button:
+          - False (default): keeps the exact original filename
+          - True: prepends 'Anonymized_'
+        """
+        dest_path = storage.get_destination_path(
+            self.session_paths.session_output_dir,
+            original_path,
+            self.session_paths.input_dir,
+        )
+        out_dir = os.path.dirname(dest_path)
+        orig_name = os.path.basename(original_path)
+
+        if self.use_anon_prefix_var.get():
+            final_name = f"Anonymized_{orig_name}"
+        else:
+            final_name = orig_name
+
+        final_path = os.path.join(out_dir, final_name)
+
+        # Safety guard: never overwrite the original input file in place
+        if os.path.abspath(final_path) == os.path.abspath(original_path):
+            final_path = os.path.join(out_dir, f"Anonymized_{orig_name}")
+
+        return final_path
+
+    def _inline_dicom_defaults_for_record(self, rec: dict) -> dict:
+        """
+        Resolves session-level tag defaults for a DICOM record, grouping slices
+        in the same folder under one PatientID and auto-incrementing across folders.
+        """
+        if not self.session_inline_defaults:
+            return {}
+
+        resolved = dict(self.session_inline_defaults)
+        base_pid = resolved.get("PatientID", "").strip()
+        if base_pid:
+            parent_key = os.path.dirname(os.path.abspath(rec["original_path"]))
+            if parent_key not in self.patient_id_map:
+                self.patient_id_map[parent_key] = base_pid
+                if self.auto_increment_id:
+                    self.session_inline_defaults["PatientID"] = dicom_profile.increment_patient_id(base_pid)
+            resolved["PatientID"] = self.patient_id_map[parent_key]
+
         return resolved
 
     def _edit_dicom_tags_for_current(self):
-        """Button handler allowing optional manual tag editing for the current DICOM file."""
+        """Button handler opening the 3-column DICOM Tag dialog for the active DICOM file."""
         rec = self.records[self.idx]
         if not rec.get("is_dcm", False):
             return
-        current = self._get_tags_for_record(rec)
+
+        path_key = os.path.abspath(rec["original_path"])
+        saved_edits = self.saved_inline_dcm_edits.get(path_key, {})
+        session_defaults = self._inline_dicom_defaults_for_record(rec)
+
         dlg = DicomTagDialog(
             self.root,
-            current,
+            dcm_path=rec["original_path"],
+            saved_edits=saved_edits,
+            session_defaults=session_defaults,
+            remember_default=self.remember_session_tags,
+            auto_inc_default=self.auto_increment_id,
             title=f"Edit DICOM Tags — {rec['filename']}",
         )
-        if dlg.result_tags is not None:
-            rec["custom_midas_tags"] = dlg.result_tags
+        if dlg.result_edits is not None:
+            if dlg.result_edits:
+                self.saved_inline_dcm_edits[path_key] = dict(dlg.result_edits)
+            else:
+                self.saved_inline_dcm_edits.pop(path_key, None)
+
             self.auto_increment_id = dlg.auto_inc_var.get()
-            if dlg.remember_var.get():
-                # Update the session baseline and prepare the next folder's ID.
-                self.midas_tags = copy.deepcopy(dlg.result_tags)
-                if self.auto_increment_id and dlg.result_tags["PatientID"]:
-                    self.midas_tags["PatientID"] = dicom_profile.increment_patient_id(
-                        dlg.result_tags["PatientID"]
-                    )
-                        
+            self.remember_session_tags = dlg.remember_var.get()
+
+            if self.remember_session_tags and dlg.result_edits:
+                parent_key = os.path.dirname(path_key)
+                entered_pid = dlg.result_edits.get("PatientID", "")
+                if entered_pid:
+                    self.patient_id_map[parent_key] = entered_pid
+                self.session_inline_defaults = dict(dlg.result_edits)
+                if self.auto_increment_id and entered_pid:
+                    self.session_inline_defaults["PatientID"] = dicom_profile.increment_patient_id(entered_pid)
+            elif not self.remember_session_tags:
+                self.session_inline_defaults = {}
+                self.patient_id_map.clear()
+
     def _build_ui(self):
         self.root.title("Anonymed — Review & Quality Control")
         self.root.configure(bg=THEME["bg"])
@@ -1014,9 +1169,49 @@ class ReviewGUI:
         ModernButton(bot, text="Skip (Leave Intact)", bg=THEME["btn_slate"], hover_bg=THEME["btn_slate_hover"],
                      command=self._skip, padx=10, pady=6).pack(side="right", padx=4)
 
+        # Output Filename Prefix Radio Buttons (Default: Original Name)
+        prefix_box = tk.Frame(bot, bg=THEME["input_bg"], padx=8, pady=4, bd=1, relief="solid")
+        prefix_box.pack(side="right", padx=8)
+
+        tk.Label(
+            prefix_box,
+            text="Output Name:",
+            fg=THEME["text_muted"],
+            bg=THEME["input_bg"],
+            font=FONT_BOLD,
+        ).pack(side="left", padx=(0, 6))
+
+        tk.Radiobutton(
+            prefix_box,
+            text="Original Name",
+            variable=self.use_anon_prefix_var,
+            value=False,
+            fg=THEME["text"],
+            bg=THEME["input_bg"],
+            selectcolor=THEME["card"],
+            activebackground=THEME["input_bg"],
+            activeforeground=THEME["text"],
+            font=FONT_BODY,
+            cursor="hand2",
+        ).pack(side="left", padx=(0, 6))
+
+        tk.Radiobutton(
+            prefix_box,
+            text="Anonymized_ Prefix",
+            variable=self.use_anon_prefix_var,
+            value=True,
+            fg=THEME["text"],
+            bg=THEME["input_bg"],
+            selectcolor=THEME["card"],
+            activebackground=THEME["input_bg"],
+            activeforeground=THEME["text"],
+            font=FONT_BODY,
+            cursor="hand2",
+        ).pack(side="left")
+
         # Legend
         leg = tk.Frame(bot, bg=THEME["card"])
-        leg.pack(side="right", padx=16)
+        leg.pack(side="right", padx=12)
         for r, (sym, col, txt) in enumerate([
             ("■", "#f59e0b", " Auto"),
             ("■", "#ef4444", " Manual"),
@@ -1160,12 +1355,16 @@ class ReviewGUI:
 
         path_key = os.path.abspath(dcm_path)
         saved_edits = self.saved_inline_dcm_edits.get(path_key, {})
+        session_defaults = self._inline_dicom_defaults_for_record(rec)
         for row in dicom_scrubber.read_current_dicom_schema(dcm_path):
             key = row["key"]
             self.inline_dcm_original_values[key] = row["current"]
             entry = self.inline_dcm_entries[key]
             entry.delete(0, tk.END)
-            entry.insert(0, saved_edits.get(key, ""))
+            entry.insert(
+                0,
+                saved_edits.get(key) or session_defaults.get(key, ""),
+            )
             self._update_inline_dicom_preview(key)
 
     def _update_inline_dicom_preview(self, key: str) -> None:
@@ -1195,7 +1394,65 @@ class ReviewGUI:
 
     def _on_close(self):
         if messagebox.askyesno("Exit Review", "Exit review now?\nPreviously saved items will remain intact."):
+            if self.pipeline is not None:
+                self.pipeline.stop()
             self.root.destroy()
+
+    def _request_record(self, idx):
+        if idx < len(self.records):
+            self._pending_idx = None
+            self._load(idx)
+            return
+        if self.pipeline is None:
+            return
+
+        self._pending_idx = idx
+        self.lbl_stat.config(
+            text=f"Waiting for item {idx + 1}; scanned "
+            f"{self.pipeline.scanned_count} of {self.pipeline.total_files}"
+        )
+        self._poll_pipeline()
+
+    def _poll_pipeline(self):
+        if self.pipeline is None or self._pending_idx is None:
+            return
+
+        try:
+            record = self.pipeline.results.get_nowait()
+        except queue.Empty:
+            if not self.pipeline.done.is_set():
+                self.root.after(100, self._poll_pipeline)
+                return
+
+            if self.pipeline.error is not None:
+                if not self._pipeline_error_shown:
+                    self._pipeline_error_shown = True
+                    failed_file = (
+                        f"\nFile: {self.pipeline.failed_path}"
+                        if self.pipeline.failed_path else ""
+                    )
+                    messagebox.showerror(
+                        "Detection Stopped",
+                        f"Scanning stopped after {self.pipeline.scanned_count} item(s)."
+                        f"{failed_file}\n\n{self.pipeline.error}",
+                        parent=self.root,
+                    )
+                    self.root.quit()
+                return
+
+            messagebox.showinfo(
+                "Review Complete",
+                f"All {len(self.records)} items processed successfully.\n\n"
+                f"Audit log saved to:\n{self.session_paths.anonymized_csv}",
+                parent=self.root,
+            )
+            self.root.quit()
+            return
+
+        self.records.append(record)
+        idx = self._pending_idx
+        self._pending_idx = None
+        self._load(idx)
 
     def _persist_current_state(self):
         """Preserves user edits and box toggles across PREV / NEXT navigation."""
@@ -1302,8 +1559,11 @@ class ReviewGUI:
             file_type_tag = " [DICOM Scan]"
 
         self.lbl_file.config(text=f"{rec['filename']}{file_type_tag}")
+        total_items = (
+            self.pipeline.total_files if self.pipeline is not None else len(self.records)
+        )
         self.lbl_stat.config(
-            text=f"Item {self.idx + 1} of {len(self.records)}   Auto: {n_on}/{len(self.auto_boxes)}   Manual: {n_man}   Total: {n_on + n_man}{kw_tag}"
+            text=f"Item {self.idx + 1} of {total_items}   Auto: {n_on}/{len(self.auto_boxes)}   Manual: {n_man}   Total: {n_on + n_man}{kw_tag}"
         )
 
     def _c(self, x, y, w, h):
@@ -1455,12 +1715,10 @@ class ReviewGUI:
         self._render()
 
     def _save_next(self):
+        if self._pending_idx is not None or not self.records:
+            return
         rec = self.records[self.idx]
-        target_out_path = storage.get_destination_path(
-            self.session_paths.session_output_dir,
-            rec["original_path"],
-            self.session_paths.input_dir,
-        )
+        target_out_path = self._resolve_target_output_path(rec["original_path"])
 
         # 1. Whole-Slide Image (NDPI)
         if rec.get("is_wsi", False):
@@ -1486,18 +1744,25 @@ class ReviewGUI:
         final_boxes = [b for i, b in enumerate(self.auto_boxes) if self.active_auto[i]] + self.user_boxes
         n_auto = sum(self.active_auto)
         n_man = len(self.user_boxes)
+
         # 2. DICOM Scan (.dcm)
         if rec.get("is_dcm", False):
             import dicom_scrubber
 
-            inline_modifications = self._cache_inline_dicom_edits(rec) if self._metadata_only else None
-            active_tags = None if self._metadata_only else self._get_tags_for_record(rec)
+            path_key = os.path.abspath(rec["original_path"])
+            if self._metadata_only:
+                inline_modifications = self._inline_dicom_defaults_for_record(rec)
+                inline_modifications.update(self._cache_inline_dicom_edits(rec))
+            else:
+                inline_modifications = self._inline_dicom_defaults_for_record(rec)
+                inline_modifications.update(self.saved_inline_dcm_edits.get(path_key, {}))
+
             out_path = dicom_scrubber.save_anonymized_dicom(
                 rec["original_path"],
                 target_out_path,
                 final_boxes,
-                tag_config=active_tags,
-                inline_modifications=inline_modifications,
+                tag_config=None,
+                inline_modifications=inline_modifications or None,
             )
 
             storage.append_anonymized_csv(
@@ -1532,12 +1797,10 @@ class ReviewGUI:
         self._advance()
 
     def _skip(self):
+        if self._pending_idx is not None or not self.records:
+            return
         rec = self.records[self.idx]
-        target_out_path = storage.get_destination_path(
-            self.session_paths.session_output_dir,
-            rec["original_path"],
-            self.session_paths.input_dir,
-        )
+        target_out_path = self._resolve_target_output_path(rec["original_path"])
         shutil.copy2(rec["original_path"], target_out_path)
         storage.append_anonymized_csv(
             self.session_paths.anonymized_csv,
@@ -1555,6 +1818,8 @@ class ReviewGUI:
     def _advance(self):
         if self.idx < len(self.records) - 1:
             self._load(self.idx + 1)
+        elif self.pipeline is not None:
+            self._request_record(self.idx + 1)
         else:
             messagebox.showinfo(
                 "Review Complete",
@@ -1564,14 +1829,25 @@ class ReviewGUI:
             self.root.quit()
 
     def _prev(self):
+        if self._pending_idx is not None:
+            self._pending_idx = None
         if self.idx > 0:
             self._persist_current_state()
             self._load(self.idx - 1)
 
     def _next(self):
+        if self._pending_idx is not None:
+            return
+        if not self.records:
+            if self.pipeline is not None:
+                self._request_record(0)
+            return
         if self.idx < len(self.records) - 1:
             self._persist_current_state()
             self._load(self.idx + 1)
+        elif self.pipeline is not None:
+            self._persist_current_state()
+            self._request_record(self.idx + 1)
 
     def _on_review_drop(self, event):
         if not self.auto_detect_cb:
